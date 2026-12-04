@@ -1,0 +1,735 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Andarium: build the complete, sideloadable IPA from this checkout and the prebuilt artifacts.
+#
+#   Run workflow (manual)      build; "release" also publishes the IPA on a GitHub release
+#   push to main / master      build, keep the IPA as a workflow artifact and, on the repository's default branch,
+#                              publish it on the release andarium-<version>-<build> (e.g. "Sync fork" on a fork)
+#   push of a tag like v1.0    build and publish the IPA on that tag's release
+#   sync-upstream.yml          merges the upstream repository into the fork's default branch on a schedule and runs
+#                              this workflow with "release" when that brought anything new
+#
+# The chain is the one Andarium/README.md documents ("Build"), run on a macOS runner:
+#
+#   1. prebuilt inputs   fetched and recognised by content (.github/ci/fetch-prebuilt.sh, place-prebuilt.py)
+#   2. dependencies      the iOS device prefixes (Mesa/KosmicKrisp GPU, GLib/libslirp network):
+#                        taken from the prebuilt inputs when they verify against this commit's manifest, otherwise
+#                        built from source with dependencies/prepare.sh + build-*.sh and cached
+#   3. runtime           cmake --preset kernarium-ios-device-android, linking the kernel bundle and the AOT artifact,
+#                        which is always generated here from the release (tools/aot/release_artifact.py) and cached
+#   4. frameworks        Kernarium/scripts/package-ios-frameworks.sh --runtimes android (steps 2-4 are skipped when
+#                        an already packaged .build/kernarium-xcframeworks is among the prebuilt inputs)
+#   5. system image      Andarium/scripts/stage-system-image.py, from the prebuilt LineageOS release
+#   6. app               xcodebuild -scheme Andarium, without a signing team
+#   7. IPA               .github/ci/package-ipa.sh: ad hoc signed with Config/Andarium.entitlements embedded, which
+#                        SideStore / AltStore re-sign at install and TrollStore installs as it is
+#
+# Prebuilt inputs:
+#
+#   the LineageOS 24 release    lineage24-mainline6.18-...  (release-manifest.json + guest/system.img[.zst|.xz|.gz])
+#                               required: it cannot be built here
+#   the Android kernel bundle   android-6.18-arm64-4k-...   (a directory with kernel-artifact.json)
+#                               optional: when it is missing it is built from source (Linux 6.18 + the tracked patch
+#                               series, kernel/mainline-6.18/build/build-kernel.sh --product android) and cached
+#
+# The rest is optional: the dependency prefixes (.build/dependencies/...) or the packaged .build/kernarium-xcframeworks.
+# The names the build expects are in kernel/mainline-6.18/artifacts/accepted-android-4k.env and
+# android/lineage-24/metadata/accepted-release.env. Give them as archives (tar, tar.gz, tar.xz, tar.zst, zip, 7z, also split
+# in parts) in any layout, from any of:
+#
+#   - the "prebuilt" input of a manual run, or the repository variable ANDARIUM_PREBUILT (input wins), a list of
+#       https://host/file.tar.zst                       an URL
+#       https://host/a.tar.001+https://host/a.tar.002   the parts of one split archive
+#       gh-release:OWNER/REPO@TAG/ASSET-GLOB            release assets (secret PREBUILT_TOKEN for a private repository;
+#       gh-release:OWNER/REPO@TAG                       NAME.001, NAME.002 ... parts are joined automatically)
+#     separated by spaces, commas or new lines;
+#   - the folder prebuilt/ of this checkout (archives or already unpacked directories; note .gitignore drops *.img).
+#
+# Making them, on the Mac that built them:
+#
+#   tar -C .build/kernel/artifacts   -cf - android-6.18-arm64-4k-<id>     | zstd -19 -T0 -o kernel.tar.zst
+#   tar -C .build/android/releases   -cf - lineage24-mainline6.18-4k-<id> | zstd -19 -T0 --long=31 -o android.tar.zst
+#   tar -C .build -cf - dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 \
+#       dependencies/ios-device-arm64/network | zstd -19 -T0 -o deps.tar.zst                   # optional
+#   split -b 1900m -d -a 3 android.tar.zst android.tar.zst.                                   # a release asset is < 2 GiB
+#   gh release create prebuilt-1 kernel.tar.zst android.tar.zst.* deps.tar.zst --repo OWNER/REPO
+#
+# then ANDARIUM_PREBUILT = gh-release:OWNER/REPO@prebuilt-1
+#
+# With none of these, the releases of this repository and then of ANDARIUM_UPSTREAM (default imxieyi/Kernarium) are
+# searched for assets that carry the accepted kernel / Android release IDs (.github/ci/discover-prebuilt.py).
+#
+# Other repository variables: ANDARIUM_RUNNER (default xcode-27, the GitHub image with Xcode 27; macos-26 has only Xcode 26), ANDARIUM_XCODE (e.g. 27.0; default the newest 27+).
+
+name: Build Andarium IPA
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v[0-9]*', '[0-9]+.[0-9]+*']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSES/**'
+  workflow_dispatch:
+    inputs:
+      prebuilt:
+        description: Prebuilt archives (URLs / gh-release:OWNER/REPO@TAG[/ASSET]); empty = variable ANDARIUM_PREBUILT + prebuilt/
+        type: string
+        default: ''
+      configuration:
+        description: Release (the distributed build, with its JIT option) or Debug
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      release:
+        description: Publish a GitHub release with the IPA
+        type: boolean
+        default: false
+      tag:
+        description: Release tag (empty = andarium-<version>-<build>)
+        type: string
+        default: ''
+      prerelease:
+        description: Mark the release as a pre-release
+        type: boolean
+        default: false
+      xcode:
+        description: Xcode version (empty = ANDARIUM_XCODE or the newest 27+)
+        type: string
+        default: ''
+      rebuild_dependencies:
+        description: Ignore the dependency cache (prefixes not among the prebuilt artifacts are built from source)
+        type: boolean
+        default: false
+
+concurrency:
+  group: andarium-ipa-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release }}
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  HOMEBREW_NO_ANALYTICS: '1'
+  # Bumping it throws away the dependency cache.
+  CACHE_VERSION: v1
+
+jobs:
+  ipa:
+    name: Andarium IPA
+    runs-on: ${{ vars.ANDARIUM_RUNNER || 'xcode-27' }}
+    timeout-minutes: 360
+    permissions:
+      contents: write             # the optional release
+    env:
+      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      PREBUILT: ${{ inputs.prebuilt || vars.ANDARIUM_PREBUILT }}
+      PREBUILT_TOKEN: ${{ secrets.PREBUILT_TOKEN }}
+      GH_TOKEN: ${{ secrets.PREBUILT_TOKEN || github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          # full history: the embedded-artifact checks of the project compare descriptors with this commit's history
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select Xcode
+        id: xcode
+        env:
+          WANTED: ${{ inputs.xcode || vars.ANDARIUM_XCODE }}
+        run: |
+          set -eu
+          # The Andarium project is the JSON format Xcode 27 reads, and everything deploys to iOS 27.0.
+          version_of() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null || true; }
+          chosen=
+          if [ -n "$WANTED" ]; then
+            for app in /Applications/Xcode_"$WANTED".app /Applications/Xcode-"$WANTED".app /Applications/Xcode_"$WANTED"*.app; do
+              [ -d "$app" ] && { chosen=$app; break; }
+            done
+            [ -n "$chosen" ] || { echo "::error::Xcode $WANTED is not installed on this runner"; ls -d /Applications/Xcode* || true; exit 1; }
+          else
+            best=
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] && [ ! -L "$app" ] || continue
+              case "$app" in *beta* | *Beta* | *_RC* ) continue ;; esac
+              version=$(version_of "$app")
+              major=${version%%.*}
+              case "$major" in ''|*[!0-9]*) continue ;; esac
+              [ "$major" -ge 27 ] || continue
+              key=$(printf '%s' "$version" | awk -F. '{ printf "%04d%04d%04d", $1, $2, $3 }')
+              if [ -z "$best" ] || [ "$key" -gt "$best" ]; then best=$key; chosen=$app; fi
+            done
+            if [ -z "$chosen" ]; then
+              # no stable 27+: take a beta / RC 27+ rather than fail
+              for app in /Applications/Xcode*.app; do
+                version=$(version_of "$app"); major=${version%%.*}
+                case "$major" in ''|*[!0-9]*) continue ;; esac
+                [ "$major" -ge 27 ] && chosen=$app
+              done
+            fi
+            [ -n "$chosen" ] || { echo "::error::No Xcode 27 or newer on $RUNNER_NAME; set the variable ANDARIUM_RUNNER to a newer image"; ls -d /Applications/Xcode* || true; exit 1; }
+          fi
+          sudo xcode-select -s "$chosen/Contents/Developer"
+          xcodebuild -version
+          echo "path=$chosen" >> "$GITHUB_OUTPUT"
+          echo "version=$(xcodebuild -version | awk 'NR==1 { print $2 }')-$(xcodebuild -version | awk 'NR==2 { print $3 }')" >> "$GITHUB_OUTPUT"
+          echo "sdk=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        env:
+          KEEP: ${{ steps.xcode.outputs.path }}
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          # The system image is several GB and is copied a few times on its way into the IPA.
+          for app in /Applications/Xcode*.app; do
+            [ "$app" = "$KEEP" ] || [ -L "$app" ] || sudo rm -rf "$app" &
+          done
+          xcrun simctl delete all >/dev/null 2>&1 || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches /Users/runner/Library/Android /usr/local/share/dotnet \
+            /Users/runner/.dotnet /Users/runner/hostedtoolcache/CodeQL 2>/dev/null &
+          wait
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Python and host tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: |
+          set -eu
+          brew install cmake ninja meson pkgconf autoconf automake gettext libtool gperf groff zstd xz lz4 sevenzip python@3.13
+          cmake --version | head -n 1
+          # Meson, Mako, PyYAML and packaging for Mesa, where the dependency scripts look first
+          python3 -m venv .build/gpu-tools-venv
+          .build/gpu-tools-venv/bin/pip install --quiet --upgrade pip
+          .build/gpu-tools-venv/bin/pip install --quiet meson mako pyyaml packaging
+          # prepare.sh replays the dependency patch series as commits
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          echo "PYTHON3=$(command -v python3)" >> "$GITHUB_ENV"
+          echo "JOBS=$(sysctl -n hw.ncpu)" >> "$GITHUB_ENV"
+          # The Android release's Magisk root files hold xz members with the ARM64 BCJ filter, which only liblzma 5.4
+          # and later decode ("Invalid or unsupported options" otherwise). The staging and the AOT generator read them
+          # with the first Python whose lzma decodes such a stream.
+          probe="$RUNNER_TEMP/arm64-bcj.xz"
+          head -c 262144 /dev/urandom | xz -z -c --arm64 --lzma2 > "$probe"
+          xz_python=
+          for py in "$(command -v python3)" "$(brew --prefix python@3.13)/bin/python3.13"; do
+            [ -x "$py" ] || continue
+            if "$py" -I -c 'import lzma, sys; lzma.decompress(open(sys.argv[1], "rb").read())' "$probe" 2>/dev/null; then
+              xz_python=$py; break
+            fi
+            echo "$py: its lzma cannot decode the ARM64 BCJ filter"
+          done
+          [ -n "$xz_python" ] || { echo "::error::No Python here decodes xz streams with the ARM64 BCJ filter"; exit 1; }
+          echo "Python for the Android image tools: $xz_python ($("$xz_python" --version))"
+          echo "XZ_PYTHON=$xz_python" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ 1. prebuilt inputs
+      - name: Restore the dependency cache
+        id: cache
+        if: ${{ !inputs.rebuild_dependencies }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
+            .build/dependencies/ios-device-arm64/network
+          key: andarium-deps-${{ env.CACHE_VERSION }}-${{ runner.arch }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('dependencies/**') }}
+          # An older entry is restored too: each prefix is verified against this commit's manifest rows for its own product
+          # (step "Verify the dependency prefixes"), and only one that does not verify is built again.
+          restore-keys: |
+            andarium-deps-${{ env.CACHE_VERSION }}-${{ runner.arch }}-${{ steps.xcode.outputs.sdk }}-
+
+      - name: Fetch the prebuilt artifacts
+        env:
+          UPSTREAM: ${{ vars.ANDARIUM_UPSTREAM || 'imxieyi/Kernarium' }}
+        run: |
+          set -eu
+          set --
+          [ -z "$PREBUILT" ] || set -- "$PREBUILT"
+          [ ! -d prebuilt ] || set -- ${1+"$@"} prebuilt
+          if [ "$#" -eq 0 ]; then
+            # Nothing named: look for this commit's accepted kernel bundle and Android release among the releases
+            # of this repository, then of the upstream one (README: "download prebuilt images from releases").
+            for repo in "$GITHUB_REPOSITORY" $UPSTREAM; do
+              found=$(python3 -I .github/ci/discover-prebuilt.py --root "$GITHUB_WORKSPACE" --repo "$repo")
+              if [ -n "$found" ]; then
+                echo "Using the prebuilt artifacts of $repo:"; printf '  %s\n' $found
+                set -- $found
+                break
+              fi
+            done
+          fi
+          if [ "$#" -eq 0 ]; then
+            . kernel/mainline-6.18/artifacts/accepted-android-4k.env
+            . android/lineage-24/metadata/accepted-release.env
+            echo "::error::No prebuilt artifacts. Give the kernel bundle $UML_KERNEL_ARTIFACT_DIRECTORY_NAME and the Android release $LINEAGE24_ACCEPTED_DIRECTORY_NAME (archives) with the 'prebuilt' input of Run workflow, the repository variable ANDARIUM_PREBUILT, or a prebuilt/ folder; none was found among the releases of $GITHUB_REPOSITORY or $UPSTREAM either (see .github/BUILD-IPA.md)"
+            exit 1
+          fi
+          sh .github/ci/fetch-prebuilt.sh "$RUNNER_TEMP/prebuilt" "$@"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Recognise and place them
+        id: place
+        run: |
+          set -eu
+          set -- "$RUNNER_TEMP"/prebuilt/*
+          python3 -I .github/ci/place-prebuilt.py --root "$GITHUB_WORKSPACE" "$@"
+          rm -rf "$RUNNER_TEMP/prebuilt"
+
+      - name: Check the required inputs
+        id: inputs
+        env:
+          KERNEL_DIR: ${{ steps.place.outputs.kernel_dir }}
+          ANDROID_DIR: ${{ steps.place.outputs.android_dir }}
+          XCFRAMEWORKS: ${{ steps.place.outputs.xcframeworks }}
+        run: |
+          set -eu
+          . kernel/mainline-6.18/artifacts/accepted-android-4k.env
+          . android/lineage-24/metadata/accepted-release.env
+          missing=0
+          if [ -z "$ANDROID_DIR" ]; then
+            echo "::error::The LineageOS release was not among the prebuilt artifacts (expected $LINEAGE24_ACCEPTED_DIRECTORY_NAME: release-manifest.json + guest/system.img)"
+            missing=1
+          elif [ "$(basename "$ANDROID_DIR")" != "$LINEAGE24_ACCEPTED_DIRECTORY_NAME" ]; then
+            echo "::warning::The LineageOS release is $(basename "$ANDROID_DIR"), this commit accepts $LINEAGE24_ACCEPTED_DIRECTORY_NAME"
+          fi
+          if [ "$XCFRAMEWORKS" != true ]; then
+            if [ -z "$KERNEL_DIR" ]; then
+              echo "::notice::The Android kernel bundle $UML_KERNEL_ARTIFACT_DIRECTORY_NAME is not among the prebuilt artifacts: it is built from source"
+              echo "build_kernel=true" >> "$GITHUB_OUTPUT"
+            elif [ "$(basename "$KERNEL_DIR")" != "$UML_KERNEL_ARTIFACT_DIRECTORY_NAME" ]; then
+              echo "::warning::The kernel bundle is $(basename "$KERNEL_DIR"), this commit accepts $UML_KERNEL_ARTIFACT_DIRECTORY_NAME"
+            fi
+          fi
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+          exit "$missing"
+
+      # ------------------------------------------------------------------ 1b. the Android kernel, when it is not published
+      # kernel/mainline-6.18/README.md, "Standalone build and publication": replay the pinned Linux 6.18 stable commit and
+      # the tracked patch series on a case-sensitive volume, build the android product with BTF (pahole and libelf from the
+      # kernel-host-tools prefix) and publish the bundle. It is published under the accepted release ID plus "-ci": the
+      # kernel release string names the replay commit, which differs from the upstream builder's, so the bundle is imported
+      # by path (ABI, family, slice and series are still checked) rather than as the accepted descriptor's own bundle.
+      - name: Restore the kernel cache
+        id: kernel-cache
+        if: steps.inputs.outputs.build_kernel == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .build/kernel/artifacts-ci
+            .build/dependencies/kernel-host-tools
+          key: andarium-kernel-${{ env.CACHE_VERSION }}-${{ runner.arch }}-${{ hashFiles('kernel/**', 'dependencies/manifest.tsv', 'dependencies/kernel-host-tools/**', 'dependencies/build-kernel-host-tools.sh', 'dependencies/patches/elfutils/**', 'dependencies/patches/libbpf/**', 'dependencies/patches/dwarves/**', 'dependencies/patches/musl-obstack/**') }}
+
+      - name: Kernel toolchain and case-sensitive volume
+        id: ktool
+        if: steps.inputs.outputs.build_kernel == 'true' && steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          brew install make lld llvm
+          # Apple's clang when it compiles Linux 6.18's __counted_by type expressions, else Homebrew's LLVM
+          probe='#define __counted_by(m) __attribute__((__counted_by__(m)))
+          struct p { int count; int values[] __counted_by(count); };
+          int f(struct p *x) { return __builtin_types_compatible_p(__typeof__(x->values), __typeof__(&(x->values)[0])); }'
+          llvm=$(brew --prefix llvm)/bin
+          if printf '%s\n' "$probe" | xcrun clang -x c -Werror -c -o /dev/null - 2>/dev/null; then
+            cc=$(xcrun --find clang)
+          else
+            cc=$llvm/clang
+          fi
+          echo "Kernel compiler: $cc ($("$cc" --version | head -n 1))"
+          {
+            echo "UML_KERNEL_CC=$cc"
+            echo "UML_KERNEL_HOST_CC=$cc"
+            echo "UML_KERNEL_LD=$(brew --prefix lld)/bin/ld.lld"
+            echo "UML_KERNEL_MAKE=$(brew --prefix make)/bin/gmake"
+            echo "KERNEL_OBJCOPY=$llvm/llvm-objcopy"
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)"
+          } >> "$GITHUB_ENV"
+          # Linux must be checked out on a case-sensitive file system; the runner's is not.
+          hdiutil create -size 60g -type SPARSE -fs 'Case-sensitive APFS' -volname KernelBuild "$RUNNER_TEMP/kernel" >/dev/null
+          hdiutil attach "$RUNNER_TEMP/kernel.sparseimage" -mountpoint /Volumes/KernelBuild -nobrowse >/dev/null
+          printf 'UML_KERNEL_SOURCE_DIR=%s\n' /Volumes/KernelBuild/linux > kernel/mainline-6.18/source-location.conf
+          echo "UML_KERNEL_CACHE_DIR=/Volumes/KernelBuild/cache" >> "$GITHUB_ENV"
+
+      - name: Build the kernel host tools (pahole, libelf)
+        if: steps.ktool.outcome == 'success'
+        run: |
+          set -eu
+          if [ -d .build/dependencies/kernel-host-tools ] &&
+            dependencies/build-kernel-host-tools.sh --verify-only >/dev/null 2>&1; then
+            echo "kernel host tools: verified"; exit 0
+          fi
+          rm -rf .build/dependencies/kernel-host-tools
+          .github/ci/retry.sh dependencies/prepare.sh --archive-manifest dependencies/kernel-host-tools/archives.tsv
+          .github/ci/retry.sh dependencies/prepare.sh --product kernel-host-tools
+          dependencies/build-kernel-host-tools.sh --jobs "$JOBS"
+
+      - name: Replay the Linux 6.18 source
+        if: steps.ktool.outcome == 'success'
+        run: |
+          set -eu
+          .github/ci/retry.sh kernel/mainline-6.18/scripts/prepare-source.sh
+          git -C /Volumes/KernelBuild/linux log -1 --format='%h %s'
+
+      - name: Build the Android kernel
+        if: steps.ktool.outcome == 'success'
+        timeout-minutes: 150
+        run: |
+          set -eu
+          UML_KERNEL_JOBS=$JOBS kernel/mainline-6.18/build/build-kernel.sh \
+            --product android --build /Volumes/KernelBuild/build-android > "$RUNNER_TEMP/kernel-build.log" 2>&1 || {
+              grep -E 'error|Error' "$RUNNER_TEMP/kernel-build.log" | head -n 40 || true
+              tail -n 120 "$RUNNER_TEMP/kernel-build.log"; exit 1; }
+          tail -n 5 "$RUNNER_TEMP/kernel-build.log"
+
+      - name: Publish the kernel bundle
+        if: steps.ktool.outcome == 'success'
+        run: |
+          set -eu
+          . kernel/mainline-6.18/artifacts/accepted-android-4k.env
+          rm -rf .build/kernel/artifacts-ci
+          mkdir -p .build/kernel/artifacts-ci
+          python3 kernel/mainline-6.18/build/publish-artifact.py \
+            --source /Volumes/KernelBuild/linux --build /Volumes/KernelBuild/build-android \
+            --product android --slice arm64 \
+            --output-root "$GITHUB_WORKSPACE/.build/kernel/artifacts-ci" \
+            --release-id "$UML_KERNEL_ARTIFACT_RELEASE_ID-ci" \
+            --objcopy "$KERNEL_OBJCOPY"
+          rm -f kernel/mainline-6.18/source-location.conf
+          hdiutil detach /Volumes/KernelBuild -force >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP"/kernel.sparseimage*
+
+      - name: Save the kernel cache
+        if: steps.ktool.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build/kernel/artifacts-ci
+            .build/dependencies/kernel-host-tools
+          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
+
+      - name: Use the built kernel
+        if: steps.inputs.outputs.build_kernel == 'true'
+        run: |
+          set -eu
+          set -- .build/kernel/artifacts-ci/android-6.18-arm64-4k-*
+          [ -f "$1/kernel-artifact.json" ] || { echo "::error::No kernel bundle was built"; exit 1; }
+          echo "KERNEL_DIR=$GITHUB_WORKSPACE/$1" >> "$GITHUB_ENV"
+          echo "Kernel bundle: $1"
+
+      # ------------------------------------------------------------------ 2. dependencies
+      - name: Verify the dependency prefixes
+        id: deps
+        if: steps.place.outputs.xcframeworks != 'true'
+        env:
+          FROM_PREBUILT_GPU: ${{ steps.place.outputs.gpu }}
+          FROM_PREBUILT_NETWORK: ${{ steps.place.outputs.network }}
+        run: |
+          set -eu
+          D=.build/dependencies
+          check() {
+            # check NAME PREFIX FROM_PREBUILT VERIFY-COMMAND...: keep a prefix that verifies, else drop it
+            name=$1 prefix=$2 prebuilt=$3; shift 3
+            [ "$prebuilt" != true ] || echo "$name: from the prebuilt artifacts"
+            if [ -e "$prefix" ]; then
+              if "$@" >"$RUNNER_TEMP/verify-$name.log" 2>&1; then
+                echo "$name: verified prefix $prefix"; echo "$name=ok" >> "$GITHUB_OUTPUT"; return
+              fi
+              tail -n 20 "$RUNNER_TEMP/verify-$name.log"
+              echo "::warning::The $name prefix does not verify against this commit; it is built from source"
+              rm -rf "$prefix"
+            fi
+            echo "$name=build" >> "$GITHUB_OUTPUT"
+          }
+          check gpu "$D/apple-gpu-vulkan-experiment/ios-device-arm64" "$FROM_PREBUILT_GPU" \
+            dependencies/build-apple-gpu.sh --platform ios --prefix "$D/apple-gpu-vulkan-experiment/ios-device-arm64" --verify-only
+          check network "$D/ios-device-arm64/network" "$FROM_PREBUILT_NETWORK" \
+            dependencies/build-ios-network.sh --platform ios --prefix "$D/ios-device-arm64/network" --verify-only
+
+      - name: Metal toolchain
+        if: steps.deps.outputs.gpu == 'build'
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build the GPU prefix (Mesa, KosmicKrisp, virglrenderer, libepoxy)
+        if: steps.deps.outputs.gpu == 'build'
+        timeout-minutes: 200
+        run: |
+          set -eu
+          .github/ci/retry.sh dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/build-apple-gpu.sh --platform ios --jobs "$JOBS"
+
+      - name: Build the network prefix (GLib, libslirp)
+        if: steps.deps.outputs.network == 'build'
+        run: |
+          set -eu
+          .github/ci/retry.sh dependencies/prepare.sh --product ios-network
+          dependencies/build-ios-network.sh --platform ios --jobs "$JOBS"
+
+      - name: Save the dependency cache
+        # also after a partial restore (restore-keys) whose prefixes all verified, so the next run hits this exact key
+        if: steps.place.outputs.xcframeworks != 'true' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
+            .build/dependencies/ios-device-arm64/network
+          key: andarium-deps-${{ env.CACHE_VERSION }}-${{ runner.arch }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('dependencies/**') }}
+
+      - name: Drop the dependency build trees
+        if: steps.place.outputs.xcframeworks != 'true'
+        run: |
+          rm -rf .build/dependency-build .build/dependency-cache external/sources
+          df -h "$GITHUB_WORKSPACE"
+
+      # ------------------------------------------------------------------ 2b. the AOT artifact, always generated
+      # tools/aot/release_artifact.py build rewrites the release's ARM64 libraries ahead of time (blob.bin, the
+      # UmlArm64Aot framework the Android runtime links). It needs an fsck.erofs that decodes Zstandard; Homebrew's
+      # erofs-utils is built without libzstd, so the same release is built here from source with it. The runtime is then
+      # configured with UML_AOT_MODE=ON and this artifact, so a build without the AOT component fails instead.
+      - name: Restore the AOT cache
+        id: aot-cache
+        if: steps.place.outputs.xcframeworks != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .build/android/aot-ci
+            .build/tools/erofs-utils
+          key: andarium-aot-${{ env.CACHE_VERSION }}-${{ runner.arch }}-${{ hashFiles('tools/aot/**', 'android/lineage-24/metadata/accepted-release.env', 'android/lineage-24/metadata/accepted-aot.env', 'android/lineage-24/tools/**') }}
+
+      - name: Build fsck.erofs with Zstandard
+        if: steps.place.outputs.xcframeworks != 'true' && steps.aot-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          tool=.build/tools/erofs-utils/bin/fsck.erofs
+          if [ ! -x "$tool" ]; then
+            url=$(brew info --json=v2 erofs-utils | jq -r '.formulae[0].urls.stable.url')
+            echo "erofs-utils source: $url"
+            src="$RUNNER_TEMP/erofs-utils"
+            mkdir -p "$src"
+            curl --fail --location --silent --show-error --retry 5 -o "$RUNNER_TEMP/erofs-utils.tar.gz" "$url"
+            tar -xzf "$RUNNER_TEMP/erofs-utils.tar.gz" -C "$src" --strip-components 1
+            (
+              cd "$src"
+              [ -x configure ] || ./autogen.sh
+              PKG_CONFIG_PATH="$(brew --prefix zstd)/lib/pkgconfig:$(brew --prefix lz4)/lib/pkgconfig:$(brew --prefix xz)/lib/pkgconfig" \
+                ./configure --prefix="$GITHUB_WORKSPACE/.build/tools/erofs-utils" --disable-fuse --without-selinux \
+                  --enable-lz4 --enable-lzma --with-libzstd > "$RUNNER_TEMP/erofs-configure.log" 2>&1 ||
+                { tail -n 60 config.log; exit 1; }
+              grep -i 'zstd' "$RUNNER_TEMP/erofs-configure.log" || true
+              make -j"$JOBS" > "$RUNNER_TEMP/erofs-make.log" 2>&1 || { tail -n 80 "$RUNNER_TEMP/erofs-make.log"; exit 1; }
+              make install >/dev/null
+            )
+          fi
+          "$tool" --help 2>&1 | grep -i zstd >/dev/null || { "$tool" --help; echo "::error::fsck.erofs was built without Zstandard"; exit 1; }
+          "$tool" -V 2>&1 | head -n 1 || true
+
+      - name: Generate the AOT artifact
+        if: steps.place.outputs.xcframeworks != 'true' && steps.aot-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 120
+        env:
+          ANDROID_DIR: ${{ steps.place.outputs.android_dir }}
+        run: |
+          set -eu
+          out=".build/android/aot-ci/$(basename "$ANDROID_DIR")"
+          rm -rf .build/android/aot-ci
+          mkdir -p .build/android/aot-ci
+          "$XZ_PYTHON" -B tools/aot/release_artifact.py build --release "$ANDROID_DIR" \
+            --fsck-erofs "$GITHUB_WORKSPACE/.build/tools/erofs-utils/bin/fsck.erofs" \
+            --out "$GITHUB_WORKSPACE/$out" --jobs "$JOBS"
+          ls -la "$out"
+
+      - name: Save the AOT cache
+        if: steps.place.outputs.xcframeworks != 'true' && steps.aot-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build/android/aot-ci
+            .build/tools/erofs-utils
+          key: ${{ steps.aot-cache.outputs.cache-primary-key }}
+
+      - name: Use the AOT artifact
+        if: steps.place.outputs.xcframeworks != 'true'
+        env:
+          ANDROID_DIR: ${{ steps.place.outputs.android_dir }}
+        run: |
+          set -eu
+          dir="$GITHUB_WORKSPACE/.build/android/aot-ci/$(basename "$ANDROID_DIR")"
+          [ -f "$dir/artifact.json" ] || { echo "::error::No AOT artifact at $dir"; exit 1; }
+          if "$XZ_PYTHON" -B tools/aot/release_artifact.py verify --artifact "$dir" \
+               --accepted android/lineage-24/metadata/accepted-aot.env; then
+            echo "AOT artifact: identical to the one android/lineage-24/metadata/accepted-aot.env accepts"
+          else
+            echo "::notice::The generated AOT artifact differs from the accepted one (accepted-aot.env); it is linked by path"
+          fi
+          echo "AOT_DIR=$dir" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ 3-4. runtime and frameworks
+      - name: Build the Android runtime
+        if: steps.place.outputs.xcframeworks != 'true'
+        run: |
+          set -eu
+          preset=kernarium-ios-device-android
+          cmake --preset "$preset" \
+            -DUML_ANDROID17_KERNEL_ARTIFACT_DIR="$KERNEL_DIR" \
+            -DUML_AOT_MODE=ON -DUML_AOT_ARTIFACT="$AOT_DIR" \
+            -DPython3_EXECUTABLE="$XZ_PYTHON"
+          cmake --build --preset "$preset" --parallel "$JOBS"
+
+      - name: Package the frameworks
+        if: steps.place.outputs.xcframeworks != 'true'
+        run: |
+          set -eu
+          Kernarium/scripts/package-ios-frameworks.sh --runtimes android
+          ls .build/kernarium-xcframeworks
+          [ -d .build/kernarium-xcframeworks/UmlArm64Aot.xcframework ] ||
+            { echo "::error::UmlArm64Aot.xcframework was not packaged: the runtime does not link the AOT component"; exit 1; }
+          echo "AOT: the runtime links UmlArm64Aot (ahead-of-time Android libraries)"
+
+      # ------------------------------------------------------------------ 5. system image
+      - name: Stage the Android system image
+        env:
+          ANDROID_DIR: ${{ steps.place.outputs.android_dir }}
+        run: |
+          set -eu
+          . android/lineage-24/metadata/accepted-release.env
+          # The AOT artifact the runtime links must be the one of the system staged here, as the launch compares them,
+          # or Android would boot without it: --aot-artifact refuses another release's before anything is staged.
+          set --
+          [ -z "${AOT_DIR:-}" ] || set -- --aot-artifact "$AOT_DIR"
+          acceptance=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("acceptance", ""))' "$ANDROID_DIR/release-manifest.json")
+          if [ "$acceptance" = unsigned-proof ]; then
+            # An unsigned proof image (built from unsigned target files): a build stages it, an archive refuses it.
+            echo "::warning::Staging the UNSIGNED PROOF image $(basename "$ANDROID_DIR"), not an accepted release"
+            "$XZ_PYTHON" Andarium/scripts/stage-system-image.py --release "$ANDROID_DIR" --unsigned-proof ${1+"$@"}
+          elif [ "$(basename "$ANDROID_DIR")" = "$LINEAGE24_ACCEPTED_DIRECTORY_NAME" ]; then
+            "$XZ_PYTHON" Andarium/scripts/stage-system-image.py ${1+"$@"}     # checked against the accepted release too
+          else
+            "$XZ_PYTHON" Andarium/scripts/stage-system-image.py --release "$ANDROID_DIR" ${1+"$@"}
+          fi
+          rm -rf .build/android/releases     # staged as a copy; free the space before Xcode copies it again
+          du -sh .build/andarium-system
+          df -h "$GITHUB_WORKSPACE"
+
+      # ------------------------------------------------------------------ 6. app
+      - name: Build Andarium.app
+        run: |
+          set -eu
+          xcodebuild build \
+            -project Andarium/Andarium.xcodeproj \
+            -scheme Andarium \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath .build/andarium-derived-data \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || {
+              grep -E 'error:' "$RUNNER_TEMP/xcodebuild.log" | head -n 50 || true
+              tail -n 200 "$RUNNER_TEMP/xcodebuild.log"; exit 1; }
+          grep -E '^\*\* ' "$RUNNER_TEMP/xcodebuild.log" || true
+          app=".build/andarium-derived-data/Build/Products/$CONFIGURATION-iphoneos/Andarium.app"
+          [ -d "$app" ] || { tail -n 200 "$RUNNER_TEMP/xcodebuild.log"; echo "::error::xcodebuild made no $app"; exit 1; }
+          echo "APP=$app" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ 7. IPA
+      - name: Package the IPA
+        id: ipa
+        run: |
+          set -eu
+          rm -rf .build/andarium-system            # now inside the app
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          mkdir -p dist
+          sh .github/ci/package-ipa.sh "$APP" Andarium/Config/Andarium.entitlements dist/Andarium.ipa
+          rm -rf .build/andarium-derived-data
+          size=$(stat -f %z dist/Andarium.ipa)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          shasum -a 256 dist/Andarium.ipa | tee dist/Andarium.ipa.sha256
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Andarium-${{ steps.ipa.outputs.version }}-${{ steps.ipa.outputs.build }}-${{ env.CONFIGURATION }}
+          path: |
+            dist/Andarium.ipa
+            dist/Andarium.ipa.sha256
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: >-
+          startsWith(github.ref, 'refs/tags/') || inputs.release ||
+          (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+          VERSION: ${{ steps.ipa.outputs.version }}
+          BUILD: ${{ steps.ipa.outputs.build }}
+          SIZE: ${{ steps.ipa.outputs.size }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then tag=${GITHUB_REF#refs/tags/}
+          else tag=${TAG_INPUT:-andarium-$VERSION-$BUILD}; fi
+          flags=
+          [ "$PRERELEASE" != true ] || flags=--prerelease
+          notes="Andarium $VERSION ($BUILD), $CONFIGURATION, unsigned IPA for SideStore / AltStore / TrollStore. Built from $GITHUB_SHA by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # The same version built again from a newer commit: the IPA is replaced below, and the notes name the commit.
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $flags \
+              --title "Andarium $VERSION ($BUILD)" --notes "$notes"
+          fi
+          if [ "$SIZE" -lt 2147483648 ]; then
+            gh release upload "$tag" dist/Andarium.ipa dist/Andarium.ipa.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            # A release asset must be under 2 GiB: publish the IPA in parts (cat Andarium.ipa.* > Andarium.ipa).
+            split -b 1900m -d -a 3 dist/Andarium.ipa dist/Andarium.ipa.
+            gh release upload "$tag" dist/Andarium.ipa.[0-9][0-9][0-9] dist/Andarium.ipa.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+            echo "::warning::The IPA is over 2 GiB and was published in parts; join them with: cat Andarium.ipa.0* > Andarium.ipa"
+          fi
+
+      - name: Summary
+        if: always()
+        env:
+          XCODE: ${{ steps.xcode.outputs.version }}
+          ANDROID_DIR: ${{ steps.place.outputs.android_dir }}
+          XCFRAMEWORKS: ${{ steps.place.outputs.xcframeworks }}
+          BUILT_KERNEL: ${{ steps.inputs.outputs.build_kernel }}
+          AOT_CACHED: ${{ steps.aot-cache.outputs.cache-hit }}
+          GPU: ${{ steps.deps.outputs.gpu }}
+          NETWORK: ${{ steps.deps.outputs.network }}
+          VERSION: ${{ steps.ipa.outputs.version }}
+          BUILD: ${{ steps.ipa.outputs.build }}
+          SIZE: ${{ steps.ipa.outputs.size }}
+        run: |
+          {
+            echo "### Andarium IPA"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Configuration | $CONFIGURATION |"
+            echo "| Xcode | ${XCODE:-?} |"
+            echo "| Kernel bundle | $(basename "${KERNEL_DIR:-—}")$([ "$BUILT_KERNEL" = true ] && echo ' (built from source)') |"
+            echo "| Android release | $(basename "${ANDROID_DIR:-—}") |"
+            echo "| AOT | UmlArm64Aot, generated on the runner from the release$([ "$AOT_CACHED" = true ] && echo ' (cached)') |"
+            if [ "$XCFRAMEWORKS" = true ]; then
+              echo "| Frameworks | prebuilt .build/kernarium-xcframeworks |"
+            else
+              echo "| Dependencies | gpu: ${GPU:-?}, network: ${NETWORK:-?} (ok = cached/prebuilt) |"
+            fi
+            if [ -n "$SIZE" ]; then
+              echo "| IPA | Andarium $VERSION ($BUILD), $((SIZE / 1048576)) MiB |"
+            else
+              echo "| IPA | not built |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
